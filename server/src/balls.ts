@@ -23,7 +23,7 @@ export async function currentLoop(db: Db, matchId: string) {
 }
 
 /** One writer: calls are queued so two balls never get the same seq. */
-export function createSimulator(db: Db, publish: (matchId: string, ball: Ball) => void) {
+export function createSimulator(db: Db, publish: (matchId: string, ball: Ball) => void, keepLoops = 20) {
   let queue: Promise<unknown> = Promise.resolve();
   // Runs tasks one at a time, so a prediction can't slip in while a ball is being bowled
   const exclusive = <T>(task: () => Promise<T>): Promise<T> => {
@@ -31,18 +31,45 @@ export function createSimulator(db: Db, publish: (matchId: string, ball: Ball) =
     queue = result.catch(() => {});
     return result;
   };
+
+  // The current loop stays in memory, so the database isn't re-read for every ball or request
+  const cache = new Map<string, Promise<Ball[]>>();
+  const current = (matchId: string): Promise<Ball[]> => {
+    let balls = cache.get(matchId);
+    if (!balls) {
+      balls = currentLoop(db, matchId);
+      cache.set(matchId, balls);
+      // don't remember failures or unknown matches
+      balls.then((b) => { if (!b.length) cache.delete(matchId); }, () => cache.delete(matchId));
+    }
+    return balls;
+  };
+
   const bowl = (matchId: string): Promise<Ball> =>
     exclusive(async () => {
-      const history = await currentLoop(db, matchId);
+      let history = await current(matchId);
       const last = history.at(-1);
       const b = nextBall(history, last?.seq ?? 0, last?.loop ?? 1);
-      await db.query(
-        `INSERT INTO balls (match_id,seq,loop_no,innings,over_no,ball_no,batter,bowler,runs_bat,extras,extra_type,wicket)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
-        [matchId, b.seq, b.loop, b.innings, b.over, b.ball, b.batter, b.bowler, b.runs, b.extras, b.extraType, b.wicket]);
-      await scoreOver(db, matchId, [...history.filter((x) => x.loop === b.loop), b]).catch(console.error);
-      publish(matchId, { ...b, commentary: template(b) });
+      b.commentary = template(b);
+      try {
+        await db.query(
+          `INSERT INTO balls (match_id,seq,loop_no,innings,over_no,ball_no,batter,bowler,runs_bat,extras,extra_type,wicket)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+          [matchId, b.seq, b.loop, b.innings, b.over, b.ball, b.batter, b.bowler, b.runs, b.extras, b.extraType, b.wicket]);
+      } catch (err) {
+        cache.delete(matchId); // reload next time, e.g. if another server wrote this seq during a deploy
+        throw err;
+      }
+      const newLoop = last !== undefined && b.loop !== last.loop;
+      if (newLoop) history = [];
+      history.push(b);
+      cache.set(matchId, Promise.resolve(history));
+      // Old loops are removed so storage and replay size stay bounded
+      if (newLoop)
+        await db.query('DELETE FROM balls WHERE match_id=$1 AND loop_no<=$2', [matchId, b.loop - keepLoops]).catch(console.error);
+      await scoreOver(db, matchId, history).catch(console.error);
+      publish(matchId, b);
       return b;
     });
-  return Object.assign(bowl, { exclusive });
+  return Object.assign(bowl, { exclusive, current });
 }

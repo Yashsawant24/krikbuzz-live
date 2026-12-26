@@ -39,6 +39,7 @@ export function createCommentator(db: Db, send: (matchId: string, message: objec
           const line = lines.find((l: any) => l.seq === b.seq)?.line;
           if (typeof line !== 'string' || !grounded(line, b)) continue; // keeps the template line
           await db.query('UPDATE balls SET commentary=$1 WHERE match_id=$2 AND seq=$3', [line, matchId, b.seq]);
+          b.commentary = line; // also updates the copy held in memory
           send(matchId, { type: 'commentary', seq: b.seq, text: line });
         }
       } catch (err) {

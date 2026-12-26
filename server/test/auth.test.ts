@@ -8,7 +8,7 @@ test('health, signup, login and roles', async () => {
   const url = process.env.TEST_DATABASE_URL ?? 'postgres://postgres:postgres@localhost:5432/krikbuzz';
   const db = new pg.Pool({ connectionString: url });
   await db.query(readFileSync(new URL('../src/schema.sql', import.meta.url), 'utf8'));
-  const server = createApp(db, 'x'.repeat(32), Object.assign(async () => { throw new Error('unused'); }, { exclusive: <T>(t: () => Promise<T>) => t() })).listen(0);
+  const server = createApp(db, 'x'.repeat(32), Object.assign(async () => { throw new Error('unused'); }, { exclusive: <T>(t: () => Promise<T>) => t(), current: async () => [] })).listen(0);
   const base = `http://localhost:${(server.address() as any).port}/api`;
   const post = (path: string, body: object, token = '') =>
     fetch(base + path, {

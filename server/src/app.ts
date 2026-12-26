@@ -1,14 +1,14 @@
 import cors from 'cors';
 import express, { type ErrorRequestHandler } from 'express';
 import { authRouter, requireRole } from './auth.js';
-import { ballsSince, currentLoop } from './balls.js';
+import { ballsSince } from './balls.js';
 import { score, type Ball } from './cricket.js';
 import type { Db } from './db.js';
 import { askMatch } from './ask.js';
 import { moderate, rateLimiter } from './chat.js';
 import { BUCKETS, openOver } from './predictions.js';
 
-export function createApp(db: Db, secret: string, simulate: ((matchId: string) => Promise<Ball>) & { exclusive<T>(task: () => Promise<T>): Promise<T> },
+export function createApp(db: Db, secret: string, simulate: ((matchId: string) => Promise<Ball>) & { exclusive<T>(task: () => Promise<T>): Promise<T>; current(matchId: string): Promise<Ball[]> },
   chat: { publish?: (matchId: string, message: object) => void; moderate?: (text: string) => Promise<boolean>; ask?: (system: string, text: string) => Promise<string> } = {}) {
   const allowAsk = rateLimiter();
   const allow = rateLimiter();
@@ -26,16 +26,16 @@ export function createApp(db: Db, secret: string, simulate: ((matchId: string) =
     res.json({ balls: await ballsSince(db, req.params.id, since) });
   });
   app.get('/api/matches/:id/score', async (req, res) => {
-    const balls = await currentLoop(db, req.params.id);
+    const balls = await simulate.current(req.params.id);
     const innings = balls.at(-1)?.innings ?? 1;
     res.json({ innings, ...score(balls.filter((b) => b.innings === innings)) });
   });
   // What a newly opened screen needs: only the current loop, not all history
   app.get('/api/matches/:id/current', async (req, res) => {
-    res.json({ balls: await currentLoop(db, req.params.id) });
+    res.json({ balls: await simulate.current(req.params.id) });
   });
   app.get('/api/matches/:id/predictions/open', async (req, res) => {
-    res.json({ open: openOver(await currentLoop(db, req.params.id)) });
+    res.json({ open: openOver(await simulate.current(req.params.id)) });
   });
   app.post('/api/matches/:id/predictions', requireRole(db, secret, 'fan', 'admin'), async (req, res) => {
     const id = String(req.params.id);
@@ -43,7 +43,7 @@ export function createApp(db: Db, secret: string, simulate: ((matchId: string) =
     if (![1, 2].includes(innings) || !Number.isInteger(over) || over < 1 || over > 20 || !BUCKETS.includes(bucket))
       return void res.status(400).json({ error: 'Send innings, over and bucket' });
     const [status, body] = await simulate.exclusive(async (): Promise<[number, object]> => {
-      const open = openOver(await currentLoop(db, id));
+      const open = openOver(await simulate.current(id));
       if (!open || open.innings !== innings || open.over !== over)
         return [409, { error: 'Predictions are locked for that over' }];
       const { rows } = await db.query(
@@ -86,7 +86,7 @@ export function createApp(db: Db, secret: string, simulate: ((matchId: string) =
     const question = typeof req.body?.question === 'string' ? req.body.question.trim() : '';
     if (!question || question.length > 200) return void res.status(400).json({ error: 'Ask 1 to 200 characters' });
     if (!allowAsk(res.locals.user.id)) return void res.status(429).json({ error: 'Slow down and try again shortly' });
-    res.json({ answer: await askMatch(question, await currentLoop(db, String(req.params.id)), chat.ask) });
+    res.json({ answer: await askMatch(question, await simulate.current(String(req.params.id)), chat.ask) });
   });
   // Admin: bowl one extra ball now
   app.post('/api/matches/:id/simulate', requireRole(db, secret, 'admin'), async (req, res) => {
